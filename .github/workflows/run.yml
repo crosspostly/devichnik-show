@@ -2,7 +2,7 @@
 # Минуты тратятся здесь. Публичный репо — бесплатно и без лимита.
 #
 # Секреты (Settings → Secrets → Actions):
-#   ENGINE_TOKEN   — чтение приватного репо с движком (fine-grained: Contents: read)
+#   ENGINE_TOKEN   — чтение приватного репо с движком
 # Настройки (Settings → Variables, не секреты):
 #   ENGINE_REPO    — "owner/engine"
 # Запреты: никаких pull_request/pull_request_target, все uses — по SHA.
@@ -11,8 +11,31 @@ name: run
 
 on:
   schedule:
-    - cron: '*/30 * * * *'      # keep-warm / очередь, если есть незабранные задачи
+    - cron: '*/30 * * * *'
   workflow_dispatch:
+    inputs:
+      task_id:
+        description: "ID задачи"
+        required: true
+        default: "manual-test"
+      face_url:
+        description: "Публичный URL фото лица"
+        required: true
+      template_url:
+        description: "Публичный URL шаблона"
+        required: true
+      callback:
+        description: "URL для POST результата (необязательно)"
+        required: false
+        default: ""
+      archetype:
+        description: "Архетип/аркан/сущность"
+        required: false
+        default: "lada"
+      theme:
+        description: "Тема: slavic | tarot | cosmic"
+        required: false
+        default: "slavic"
   repository_dispatch:
     types: [faceswap]
 
@@ -48,7 +71,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts
-            config
+            requirements.txt
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4022e16d87065 # v5.6.0
@@ -67,6 +90,7 @@ jobs:
 
       # 3. Один шаг запуска движка. Без set -x, вывод движка — в файл.
       - name: Run engine
+        id: engine
         env:
           TASK_ID: ${{ github.event.inputs.task_id || github.event.client_payload.task_id }}
           FACE_URL: ${{ github.event.inputs.face_url || github.event.client_payload.face_url }}
@@ -84,16 +108,23 @@ jobs:
             --out-dir results \
             --log-file engine_logs/run.log
           code=$?
-          if [ "$code" -eq 0 ]; then echo "engine: ok"; else echo "engine: failed ($code)"; fi
+          if [ "$code" -eq 0 ] && [ -f "results/$TASK_ID.png" ]; then
+            echo "engine_result=ok" >> "$GITHUB_OUTPUT"
+            echo "engine: ok"
+          else
+            echo "engine_result=failed" >> "$GITHUB_OUTPUT"
+            echo "engine: failed ($code)"
+          fi
           exit 0
 
-      # 4. Коммит результата в SHOWCASE (креds уже в .git/config от шага 1)
+      # 4. Коммит результата — только файлы этой задачи, ничего служебного
       - name: Publish result
+        if: steps.engine.outputs.engine_result == 'ok'
         run: |
           set +x
           git config user.name "showcase-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add results/ || true
+          git add "results/$TASK_ID.png" "results/$TASK_ID.json"
           if git diff --cached --quiet; then
             echo "publish: nothing to commit"
           else
@@ -104,22 +135,26 @@ jobs:
 
       # 5. Отчёт обратно в Deno — только после push, URL уже жив
       - name: Notify engine host
+        if: always()
         env:
           CALLBACK: ${{ github.event.inputs.callback || github.event.client_payload.callback }}
           TASK_ID: ${{ github.event.inputs.task_id || github.event.client_payload.task_id }}
+          ENGINE_RESULT: ${{ steps.engine.outputs.engine_result }}
         run: |
           set +x
           if [ -z "$CALLBACK" ]; then echo "notify: no callback"; exit 0; fi
           repo="${{ github.repository }}"
           branch="$(git rev-parse --abbrev-ref HEAD)"
-          status="failed"
-          if [ -f "results/$TASK_ID.json" ]; then status="ok"; fi
-          url=""
-          if [ "$status" = "ok" ]; then
+          if [ "$ENGINE_RESULT" = "ok" ]; then
             url="https://raw.githubusercontent.com/$repo/$branch/results/$TASK_ID.png"
+            curl -sS -X POST "$CALLBACK" \
+              -H 'Content-Type: application/json' \
+              -d "$(printf '{"task_id":"%s","success":true,"result_url":"%s"}' "$TASK_ID" "$url")" \
+              || echo "notify: callback failed"
+          else
+            curl -sS -X POST "$CALLBACK" \
+              -H 'Content-Type: application/json' \
+              -d "$(printf '{"task_id":"%s","success":false,"error":"engine_failed"}' "$TASK_ID")" \
+              || echo "notify: callback failed"
           fi
-          curl -sS -X POST "$CALLBACK" \
-            -H 'Content-Type: application/json' \
-            -d "$(printf '{"task_id":"%s","success":%s,"result_url":"%s"}' "$TASK_ID" "$([ "$status" = ok ] && echo true || echo false)" "$url")" \
-            || echo "notify: callback failed"
         # Лог не коммитим и артефактами не заливаем — их скачает кто угодно.
