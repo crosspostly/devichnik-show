@@ -1,0 +1,4 @@
+# Служебное движка — не публикуем
+engine_logs/
+*.log
+results/.tmp/
